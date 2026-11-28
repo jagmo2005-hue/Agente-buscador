@@ -1,16 +1,22 @@
 """Agente de búsqueda web de propósito general con verificación de fuentes."""
 
+from agente_buscador.agent import QueryPlanner, ReportSynthesizer, SearchAgent
 from agente_buscador.browser import WebNavigator
 from agente_buscador.config import Settings, get_settings
 from agente_buscador.models import (
     AgenteBuscadorError,
+    AgentReport,
     BrowserNavigationError,
     ConfigurationError,
+    ContradictionNote,
     ExtractedMetadata,
     FetchedPage,
+    GapAssessment,
     IntentType,
+    LLMProviderError,
     PageStatus,
     QueryBatch,
+    ResultItem,
     SearchProviderError,
     SearchQuery,
     SearchResponse,
@@ -18,21 +24,40 @@ from agente_buscador.models import (
     SourceTier,
     StructuredJobData,
     StructuredOfferData,
+    VerificationNote,
+    VerifiedClaim,
     VisionAnalysisError,
     VisionAnalysisResult,
     VisualFinding,
+)
+from agente_buscador.verification import (
+    CitationVerifier,
+    EvidenceLedger,
+    format_report_json,
+    format_report_markdown,
+    validate_report_links,
 )
 from agente_buscador.vision import VisionAnalyzer, create_vision_analyzer
 
 __all__ = [
     "AgenteBuscadorError",
+    "AgentReport",
     "BrowserNavigationError",
+    "CitationVerifier",
     "ConfigurationError",
+    "ContradictionNote",
+    "EvidenceLedger",
     "ExtractedMetadata",
     "FetchedPage",
+    "GapAssessment",
     "IntentType",
+    "LLMProviderError",
     "PageStatus",
     "QueryBatch",
+    "QueryPlanner",
+    "ReportSynthesizer",
+    "ResultItem",
+    "SearchAgent",
     "SearchProviderError",
     "SearchQuery",
     "SearchResponse",
@@ -41,11 +66,16 @@ __all__ = [
     "SourceTier",
     "StructuredJobData",
     "StructuredOfferData",
+    "VerificationNote",
+    "VerifiedClaim",
     "VisionAnalysisError",
     "VisionAnalysisResult",
     "VisionAnalyzer",
     "VisualFinding",
     "WebNavigator",
     "create_vision_analyzer",
+    "format_report_json",
+    "format_report_markdown",
     "get_settings",
+    "validate_report_links",
 ]

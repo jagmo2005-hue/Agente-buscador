@@ -234,3 +234,90 @@ class FetchedPage(BaseModel):
     def is_readable(self) -> bool:
         """Indica si la página se abrió correctamente y contiene texto útil."""
         return self.status == PageStatus.OK and bool(self.text.strip())
+
+
+class LLMProviderError(AgenteBuscadorError):
+    """Error al consultar el modelo de lenguaje para planificación o síntesis."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.status_code = status_code
+
+
+class VerifiedClaim(BaseModel):
+    """Afirmación o dato individual respaldado por URLs reales leídas."""
+
+    statement: str
+    source_urls: list[str] = Field(default_factory=list)
+    source_dates: list[str] = Field(default_factory=list)
+
+
+class ResultItem(BaseModel):
+    """Resultado verificado incluido en el informe final al usuario."""
+
+    title: str
+    url: str
+    domain: str
+    source_tier: SourceTier = SourceTier.UNKNOWN
+    published_at: datetime | None = None
+    published_at_raw: str | None = None
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    summary: str
+    claims: list[VerifiedClaim] = Field(default_factory=list)
+    offer: StructuredOfferData | None = None
+    job: StructuredJobData | None = None
+    comparison_attributes: dict[str, str] = Field(default_factory=dict)
+    used_vision: bool = False
+    missing_fields: list[str] = Field(default_factory=list)
+
+
+class ContradictionNote(BaseModel):
+    """Registro explícito de contradicciones entre dos o más fuentes verificadas."""
+
+    topic: str
+    positions: list[str] = Field(default_factory=list)
+    source_urls: list[str] = Field(default_factory=list)
+
+
+class GapAssessment(BaseModel):
+    """Evaluación iterativa de cobertura, lagunas pendientes y consultas siguientes."""
+
+    is_covered: bool = False
+    gaps: list[str] = Field(default_factory=list)
+    follow_up_queries: list[SearchQuery] = Field(default_factory=list)
+    follow_up_urls: list[str] = Field(default_factory=list)
+    contradictions: list[ContradictionNote] = Field(default_factory=list)
+
+
+class VerificationNote(BaseModel):
+    """Nota de auditoría: qué se verificó realmente y qué no se pudo verificar."""
+
+    verified_urls: list[str] = Field(default_factory=list)
+    verified_count: int = 0
+    vision_analyzed_urls: list[str] = Field(default_factory=list)
+    unverified_or_blocked: list[str] = Field(default_factory=list)
+    rejected_unvisited_urls: list[str] = Field(default_factory=list)
+    gaps_remaining: list[str] = Field(default_factory=list)
+    contradictions: list[ContradictionNote] = Field(default_factory=list)
+
+
+class AgentReport(BaseModel):
+    """Informe final estructurado conforme al formato obligatorio."""
+
+    question: str
+    intent: IntentType
+    search_provider: str
+    iterations_run: int = 1
+    executed_queries: list[str] = Field(default_factory=list)
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    brief_summary: str
+    summary_claims: list[VerifiedClaim] = Field(default_factory=list)
+    results: list[ResultItem] = Field(default_factory=list)
+    verification: VerificationNote = Field(default_factory=VerificationNote)
