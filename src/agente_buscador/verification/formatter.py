@@ -47,6 +47,28 @@ def format_report_markdown(report: AgentReport) -> str:
         lines.append("No se obtuvieron resultados legibles verificados.")
         lines.append("")
     else:
+        if report.intent == IntentType.COMPARISON and any(
+            item.comparison_attributes for item in report.results
+        ):
+            attr_keys = list(
+                dict.fromkeys(key for item in report.results for key in item.comparison_attributes)
+            )
+            if attr_keys:
+                headers = ["Fuente", *attr_keys, "Enlace"]
+                lines.append("| " + " | ".join(headers) + " |")
+                lines.append("| " + " | ".join("---" for _ in headers) + " |")
+                for item in report.results:
+                    row = [
+                        item.title.replace("|", "/"),
+                        *[
+                            item.comparison_attributes.get(k, "No indicado").replace("|", "/")
+                            for k in attr_keys
+                        ],
+                        f"[ver fuente]({item.url})",
+                    ]
+                    lines.append("| " + " | ".join(row) + " |")
+                lines.append("")
+
         for idx, item in enumerate(report.results, start=1):
             lines.append(f"### {idx}. [{item.title}]({item.url})")
             lines.append(

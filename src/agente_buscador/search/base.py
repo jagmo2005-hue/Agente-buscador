@@ -25,12 +25,47 @@ _RELATIVE_TIME_RE = re.compile(
 )
 
 
+_SPANISH_MONTHS: dict[str, int] = {
+    "enero": 1,
+    "ene": 1,
+    "febrero": 2,
+    "feb": 2,
+    "marzo": 3,
+    "mar": 3,
+    "abril": 4,
+    "abr": 4,
+    "mayo": 5,
+    "may": 5,
+    "junio": 6,
+    "jun": 6,
+    "julio": 7,
+    "jul": 7,
+    "agosto": 8,
+    "ago": 8,
+    "septiembre": 9,
+    "setiembre": 9,
+    "sep": 9,
+    "sept": 9,
+    "octubre": 10,
+    "oct": 10,
+    "noviembre": 11,
+    "nov": 11,
+    "diciembre": 12,
+    "dic": 12,
+}
+
+_SPANISH_DATE_RE = re.compile(
+    r"^(\d{1,2})\s+(?:de\s+)?([a-záéíóú]+)\.?\s+(?:de\s+|del\s+)?(\d{4})$",
+    re.IGNORECASE,
+)
+
+
 def parse_published_datetime(
     raw: str | None,
     *,
     reference_now: datetime | None = None,
 ) -> datetime | None:
-    """Convierte fechas ISO, RFC-2822 o relativas habituales a datetime UTC."""
+    """Convierte fechas ISO, RFC-2822, españolas o relativas habituales a datetime UTC."""
     if not raw or not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -58,12 +93,32 @@ def parse_published_datetime(
     except (TypeError, ValueError):
         pass
 
-    # 3. Formatos de fecha frecuentes
-    for fmt in ("%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y", "%Y/%m/%d", "%d/%m/%Y"):
+    # 3. Formatos de fecha frecuentes (EN / ES numéricos)
+    for fmt in (
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%B %d %Y",
+        "%b %d %Y",
+        "%Y/%m/%d",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+    ):
         try:
             return datetime.strptime(text, fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
+
+    # 4. Fechas textuales en español (ej. "28 de noviembre de 2026" o "28 nov. 2026")
+    es_match = _SPANISH_DATE_RE.match(text)
+    if es_match:
+        day_val = int(es_match.group(1))
+        month_val = _SPANISH_MONTHS.get(es_match.group(2).lower())
+        year_val = int(es_match.group(3))
+        if month_val is not None:
+            try:
+                return datetime(year_val, month_val, day_val, tzinfo=UTC)
+            except ValueError:
+                pass
 
     # 4. Expresiones relativas
     lowered = text.lower()

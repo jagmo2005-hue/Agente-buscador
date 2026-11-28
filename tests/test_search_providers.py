@@ -117,6 +117,11 @@ def test_parse_published_datetime_formats() -> None:
     assert parse_published_datetime("ayer", reference_now=ref) == datetime(
         2026, 11, 27, 12, 0, tzinfo=UTC
     )
+    assert parse_published_datetime("28 de noviembre de 2026") == datetime(
+        2026, 11, 28, 0, 0, tzinfo=UTC
+    )
+    assert parse_published_datetime("5 nov. 2026") == datetime(2026, 11, 5, 0, 0, tzinfo=UTC)
+    assert parse_published_datetime("28-11-2026") == datetime(2026, 11, 28, 0, 0, tzinfo=UTC)
     assert parse_published_datetime("fecha desconocida") is None
 
 
