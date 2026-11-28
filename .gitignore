@@ -37,6 +37,11 @@ htmlcov/
 .tox/
 .nox/
 
+# Agent runtime caches & captures
+.agente_cache/
+screenshots/
+*.png
+
 # Environment variables & local files
 .env
 .env.*
