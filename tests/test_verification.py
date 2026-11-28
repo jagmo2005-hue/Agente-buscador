@@ -1,0 +1,320 @@
+"""Tests de la Fase 4: citas obligatorias, bloqueo de URLs inventadas y formatos."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from agente_buscador.models import (
+    AgentReport,
+    ContradictionNote,
+    ExtractedMetadata,
+    FetchedPage,
+    IntentType,
+    PageStatus,
+    ResultItem,
+    SourceTier,
+    StructuredJobData,
+    StructuredOfferData,
+    VerificationNote,
+    VerifiedClaim,
+)
+from agente_buscador.verification.checker import CitationVerifier, validate_report_links
+from agente_buscador.verification.formatter import format_report_json, format_report_markdown
+from agente_buscador.verification.ledger import EvidenceLedger
+
+
+def _make_readable_page(
+    url: str,
+    *,
+    title: str = "Página verificada",
+    text: str = "Contenido suficientemente largo leído en la web.",
+    tier: SourceTier = SourceTier.UNKNOWN,
+    published_at: datetime | None = None,
+    offers: list[StructuredOfferData] | None = None,
+    jobs: list[StructuredJobData] | None = None,
+) -> FetchedPage:
+    return FetchedPage(
+        requested_url=url,
+        final_url=url,
+        canonical_url=url,
+        domain=url.split("/")[2],
+        status=PageStatus.OK,
+        http_status=200,
+        title=title,
+        text=text,
+        text_length=len(text),
+        source_tier=tier,
+        metadata=ExtractedMetadata(
+            title=title,
+            published_at=published_at,
+            offers=offers or [],
+            jobs=jobs or [],
+        ),
+    )
+
+
+def test_ledger_only_verifies_readable_opened_pages() -> None:
+    ledger = EvidenceLedger()
+    ok_page = _make_readable_page("https://oficial.example/docs")
+    blocked_page = FetchedPage(
+        requested_url="https://bloqueado.example/item",
+        final_url="https://bloqueado.example/item",
+        canonical_url="https://bloqueado.example/item",
+        domain="bloqueado.example",
+        status=PageStatus.BLOCKED,
+        http_status=403,
+        blocked_reason="HTTP 403",
+    )
+    empty_page = FetchedPage(
+        requested_url="https://vacio.example",
+        final_url="https://vacio.example",
+        canonical_url="https://vacio.example",
+        domain="vacio.example",
+        status=PageStatus.EMPTY,
+        http_status=200,
+        text="",
+    )
+
+    ledger.record_pages([ok_page, blocked_page, empty_page])
+
+    assert ledger.is_verified_url("https://oficial.example/docs")
+    assert not ledger.is_verified_url("https://bloqueado.example/item")
+    assert not ledger.is_verified_url("https://vacio.example")
+    assert not ledger.is_verified_url("https://inventado.example/nunca-abierto")
+    assert len(ledger.get_failed_or_blocked()) == 2
+
+
+def test_citation_verifier_strips_invented_and_unvisited_urls() -> None:
+    ledger = EvidenceLedger()
+    real_url = "https://tienda.example/monitor-oled"
+    ledger.record_page(
+        _make_readable_page(
+            real_url,
+            title="Monitor OLED 27",
+            offers=[
+                StructuredOfferData(
+                    product_name="Monitor OLED 27",
+                    price="599.00",
+                    currency="EUR",
+                    store="Tienda Directa",
+                    direct_url=real_url,
+                )
+            ],
+        )
+    )
+    ledger.record_page(
+        FetchedPage(
+            requested_url="https://blocked.example/oferta",
+            final_url="https://blocked.example/oferta",
+            canonical_url="https://blocked.example/oferta",
+            domain="blocked.example",
+            status=PageStatus.BLOCKED,
+            blocked_reason="CAPTCHA",
+        )
+    )
+
+    draft = AgentReport(
+        question="Mejor oferta monitor OLED",
+        intent=IntentType.OFFERS,
+        search_provider="tavily",
+        brief_summary="Monitor OLED por 599 EUR.",
+        summary_claims=[
+            VerifiedClaim(
+                statement="Precio 599 EUR en Tienda Directa.",
+                source_urls=[real_url, "https://inventado.example/alucinacion"],
+            ),
+            VerifiedClaim(
+                statement="Afirmación falsa sin fuente real.",
+                source_urls=["https://no-abierta.example/snippet"],
+            ),
+        ],
+        results=[
+            ResultItem(
+                title="Monitor OLED 27",
+                url=real_url,
+                domain="tienda.example",
+                summary="Oferta en Tienda Directa a 599.00 EUR.",
+                claims=[
+                    VerifiedClaim(
+                        statement="Precio verificado 599.00 EUR",
+                        source_urls=[real_url],
+                    ),
+                    VerifiedClaim(
+                        statement="Dato inventado",
+                        source_urls=["https://inventado-2.example/falso"],
+                    ),
+                ],
+                offer=StructuredOfferData(
+                    product_name="Monitor OLED 27",
+                    price="599.00",
+                    currency="EUR",
+                    store="Tienda Directa",
+                    direct_url="https://inventado-tienda.example/fake",
+                ),
+            ),
+            ResultItem(
+                title="Resultado inventado",
+                url="https://alucinacion-total.example/x",
+                domain="alucinacion-total.example",
+                summary="Este resultado no fue abierto.",
+            ),
+        ],
+    )
+
+    verified = CitationVerifier().verify_and_sanitize(draft, ledger)
+
+    assert validate_report_links(verified, ledger) == []
+    assert len(verified.results) == 1
+    assert verified.results[0].url == real_url
+    assert verified.results[0].offer is not None
+    assert verified.results[0].offer.direct_url == real_url
+    assert len(verified.results[0].claims) == 1
+    assert len(verified.summary_claims) == 1
+    assert verified.summary_claims[0].source_urls == [real_url]
+
+    rejected = set(verified.verification.rejected_unvisited_urls)
+    assert "https://inventado.example/alucinacion" in rejected
+    assert "https://no-abierta.example/snippet" in rejected
+    assert "https://alucinacion-total.example/x" in rejected
+    assert "https://inventado-tienda.example/fake" in rejected
+    assert any(
+        "https://blocked.example/oferta" in note
+        for note in verified.verification.unverified_or_blocked
+    )
+
+
+def test_research_prioritizes_primary_sources_and_formats_contradictions() -> None:
+    ledger = EvidenceLedger()
+    blog_url = "https://medium.com/opinion/baterias"
+    arxiv_url = "https://arxiv.org/abs/2601.12345"
+
+    ledger.record_pages(
+        [
+            _make_readable_page(
+                blog_url,
+                title="Blog opinión sobre baterías",
+                tier=SourceTier.SECONDARY,
+                published_at=datetime(2026, 10, 1, tzinfo=UTC),
+            ),
+            _make_readable_page(
+                arxiv_url,
+                title="Estudio primario sobre baterías",
+                tier=SourceTier.PRIMARY,
+                published_at=datetime(2026, 11, 15, tzinfo=UTC),
+            ),
+        ]
+    )
+
+    draft = AgentReport(
+        question="Investigación sobre densidad energética",
+        intent=IntentType.RESEARCH,
+        search_provider="brave",
+        brief_summary="Comparación de fuentes sobre densidad energética.",
+        results=[
+            ResultItem(
+                title="Blog opinión sobre baterías",
+                url=blog_url,
+                domain="medium.com",
+                source_tier=SourceTier.SECONDARY,
+                published_at=datetime(2026, 10, 1, tzinfo=UTC),
+                summary="El blog indica 350 Wh/kg.",
+                claims=[VerifiedClaim(statement="350 Wh/kg según blog", source_urls=[blog_url])],
+            ),
+            ResultItem(
+                title="Estudio primario sobre baterías",
+                url=arxiv_url,
+                domain="arxiv.org",
+                source_tier=SourceTier.PRIMARY,
+                published_at=datetime(2026, 11, 15, tzinfo=UTC),
+                summary="El paper reporta 420 Wh/kg en laboratorio.",
+                claims=[VerifiedClaim(statement="420 Wh/kg en paper", source_urls=[arxiv_url])],
+            ),
+        ],
+        verification=VerificationNote(
+            contradictions=[
+                ContradictionNote(
+                    topic="Densidad energética reportada",
+                    positions=["420 Wh/kg (arxiv.org)", "350 Wh/kg (medium.com)"],
+                    source_urls=[arxiv_url, blog_url],
+                )
+            ]
+        ),
+    )
+
+    verified = CitationVerifier().verify_and_sanitize(draft, ledger)
+    assert validate_report_links(verified, ledger) == []
+    # Fuente primaria primero en investigación
+    assert verified.results[0].url == arxiv_url
+    assert verified.results[0].source_tier == SourceTier.PRIMARY
+
+    markdown = format_report_markdown(verified)
+    assert "## Resumen breve" in markdown
+    assert "## Resultados verificados" in markdown
+    assert "## Nota de verificación" in markdown
+    assert "Contradicciones detectadas entre fuentes" in markdown
+    assert arxiv_url in markdown
+
+    json_out = format_report_json(verified)
+    assert arxiv_url in json_out
+
+
+def test_jobs_and_empty_evidence_report_missing_fields_honestly() -> None:
+    ledger = EvidenceLedger()
+    job_url = "https://boards.greenhouse.io/acme/jobs/10"
+    ledger.record_page(
+        _make_readable_page(
+            job_url,
+            title="Python Engineer",
+            tier=SourceTier.OFFICIAL,
+            jobs=[
+                StructuredJobData(
+                    title="Python Engineer",
+                    company="Acme",
+                    location=None,
+                    original_url=job_url,
+                )
+            ],
+        )
+    )
+
+    job_report = CitationVerifier().verify_and_sanitize(
+        AgentReport(
+            question="Empleo Python",
+            intent=IntentType.JOBS,
+            search_provider="tavily",
+            brief_summary="Vacante encontrada en Acme.",
+            results=[
+                ResultItem(
+                    title="Python Engineer",
+                    url=job_url,
+                    domain="boards.greenhouse.io",
+                    source_tier=SourceTier.OFFICIAL,
+                    summary="Puesto en Acme.",
+                    job=StructuredJobData(
+                        title="Python Engineer",
+                        company="Acme",
+                        location=None,
+                        original_url=job_url,
+                    ),
+                )
+            ],
+        ),
+        ledger,
+    )
+    assert validate_report_links(job_report, ledger) == []
+    missing = job_report.results[0].missing_fields
+    assert any("ubicación" in m for m in missing)
+    assert any("fecha de publicación" in m for m in missing)
+
+    empty_report = CitationVerifier().verify_and_sanitize(
+        AgentReport(
+            question="Dato inexistente",
+            intent=IntentType.GENERAL,
+            search_provider="tavily",
+            brief_summary="Texto que debería sustituirse",
+            results=[],
+        ),
+        EvidenceLedger(),
+    )
+    assert empty_report.verification.verified_count == 0
+    assert "No se pudieron verificar fuentes web legibles" in empty_report.brief_summary
