@@ -98,7 +98,11 @@ def search_command(
         return format_report_markdown(report)
 
     try:
-        rendered = asyncio.run(_execute())
+        with err_console.status(
+            f"[cyan]Buscando y verificando fuentes para '{question}'...[/cyan]",
+            spinner="dots",
+        ):
+            rendered = asyncio.run(_execute())
     except AgenteBuscadorError as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc

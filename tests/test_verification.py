@@ -318,3 +318,69 @@ def test_jobs_and_empty_evidence_report_missing_fields_honestly() -> None:
     )
     assert empty_report.verification.verified_count == 0
     assert "No se pudieron verificar fuentes web legibles" in empty_report.brief_summary
+
+
+def test_inline_url_redaction_and_comparison_table() -> None:
+    ledger = EvidenceLedger()
+    pg_url = "https://www.postgresql.org/about/"
+    duck_url = "https://duckdb.org/why_duckdb"
+    ledger.record_pages(
+        [
+            _make_readable_page(pg_url, title="PostgreSQL", tier=SourceTier.OFFICIAL),
+            _make_readable_page(duck_url, title="DuckDB", tier=SourceTier.OFFICIAL),
+        ]
+    )
+
+    draft = AgentReport(
+        question="PostgreSQL vs DuckDB",
+        intent=IntentType.COMPARISON,
+        search_provider="tavily",
+        brief_summary=(
+            "Comparamos PostgreSQL frente a DuckDB; ver también https://inventado.example/blog."
+        ),
+        results=[
+            ResultItem(
+                title="PostgreSQL",
+                url=pg_url,
+                domain="postgresql.org",
+                source_tier=SourceTier.OFFICIAL,
+                summary="Motor OLTP robusto (más en https://falso.example/pg).",
+                claims=[
+                    VerifiedClaim(
+                        statement="Soporta concurrencia transaccional.",
+                        source_urls=[pg_url],
+                    )
+                ],
+                comparison_attributes={"Enfoque": "OLTP", "Licencia": "PostgreSQL"},
+            ),
+            ResultItem(
+                title="DuckDB",
+                url=duck_url,
+                domain="duckdb.org",
+                source_tier=SourceTier.OFFICIAL,
+                summary="Motor OLAP embebido.",
+                claims=[
+                    VerifiedClaim(
+                        statement="Ejecución columnar en proceso.",
+                        source_urls=[duck_url],
+                    )
+                ],
+                comparison_attributes={"Enfoque": "OLAP embebido", "Licencia": "MIT"},
+            ),
+        ],
+    )
+
+    verified = CitationVerifier().verify_and_sanitize(draft, ledger)
+    assert validate_report_links(verified, ledger) == []
+    assert "https://inventado.example/blog" not in verified.brief_summary
+    assert "[enlace no verificado eliminado]" in verified.brief_summary
+    assert "https://falso.example/pg" not in verified.results[0].summary
+    assert "https://inventado.example/blog" in verified.verification.rejected_unvisited_urls
+    assert "https://falso.example/pg" in verified.verification.rejected_unvisited_urls
+
+    markdown = format_report_markdown(verified)
+    assert "| Fuente | Enfoque | Licencia | Enlace |" in markdown
+    assert (
+        "| PostgreSQL | OLTP | PostgreSQL | [ver fuente](https://www.postgresql.org/about/) |"
+        in markdown
+    )

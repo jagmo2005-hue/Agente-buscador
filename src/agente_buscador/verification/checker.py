@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from agente_buscador.models import (
     AgentReport,
     IntentType,
@@ -11,6 +13,13 @@ from agente_buscador.models import (
 )
 from agente_buscador.utils.urls import canonicalize_url, is_valid_http_url
 from agente_buscador.verification.ledger import EvidenceLedger
+
+_INLINE_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+_TRAILING_PUNCT = ".,;:!?)]}>'\""
+
+
+def _extract_inline_urls(text: str) -> list[str]:
+    return [match.group(0).rstrip(_TRAILING_PUNCT) for match in _INLINE_URL_RE.finditer(text)]
 
 
 def _format_source_date(item: ResultItem) -> str:
@@ -32,14 +41,33 @@ class CitationVerifier:
         """Filtra URLs no verificadas, valida campos por modo y genera VerificationNote."""
         rejected_urls: list[str] = list(report.verification.rejected_unvisited_urls)
 
+        def _record_rejected(url: str) -> None:
+            if url and url not in rejected_urls:
+                rejected_urls.append(url)
+
+        def _sanitize_inline_text(text: str) -> str:
+            if not text:
+                return text
+
+            def _replace(match: re.Match[str]) -> str:
+                raw_token = match.group(0)
+                cleaned = raw_token.rstrip(_TRAILING_PUNCT)
+                suffix = raw_token[len(cleaned) :]
+                resolved = ledger.resolve_verified_url(cleaned)
+                if resolved is not None:
+                    return f"{resolved}{suffix}"
+                _record_rejected(cleaned)
+                return f"[enlace no verificado eliminado]{suffix}"
+
+            return _INLINE_URL_RE.sub(_replace, text)
+
         def _filter_urls(urls: list[str]) -> list[str]:
             valid: list[str] = []
             seen: set[str] = set()
             for raw_url in urls:
                 resolved = ledger.resolve_verified_url(raw_url)
                 if resolved is None:
-                    if raw_url and raw_url not in rejected_urls:
-                        rejected_urls.append(raw_url)
+                    _record_rejected(raw_url)
                     continue
                 canon = canonicalize_url(resolved)
                 if canon not in seen:
@@ -53,28 +81,34 @@ class CitationVerifier:
         for item in report.results:
             resolved_primary = ledger.resolve_verified_url(item.url)
             if resolved_primary is None:
-                if item.url and item.url not in rejected_urls:
-                    rejected_urls.append(item.url)
+                _record_rejected(item.url)
                 continue
 
             page = ledger.get_page(resolved_primary)
             assert page is not None
 
+            clean_summary = _sanitize_inline_text(item.summary.strip())
+
             sanitized_claims: list[VerifiedClaim] = []
             for claim in item.claims:
                 valid_sources = _filter_urls(claim.source_urls)
                 if not valid_sources:
-                    # Un dato/afirmación sin enlace verificado nunca puede pasar sin cita.
                     continue
                 dates = claim.source_dates or [_format_source_date(item)]
                 sanitized_claims.append(
-                    claim.model_copy(update={"source_urls": valid_sources, "source_dates": dates})
+                    claim.model_copy(
+                        update={
+                            "statement": _sanitize_inline_text(claim.statement),
+                            "source_urls": valid_sources,
+                            "source_dates": dates,
+                        }
+                    )
                 )
 
-            if not sanitized_claims and item.summary.strip():
+            if not sanitized_claims and clean_summary:
                 sanitized_claims = [
                     VerifiedClaim(
-                        statement=item.summary.strip(),
+                        statement=clean_summary,
                         source_urls=[resolved_primary],
                         source_dates=[_format_source_date(item)],
                     )
@@ -84,8 +118,7 @@ class CitationVerifier:
             if offer and offer.direct_url:
                 resolved_offer_url = ledger.resolve_verified_url(offer.direct_url)
                 if resolved_offer_url is None:
-                    if offer.direct_url not in rejected_urls:
-                        rejected_urls.append(offer.direct_url)
+                    _record_rejected(offer.direct_url)
                     offer = offer.model_copy(update={"direct_url": resolved_primary})
                 else:
                     offer = offer.model_copy(update={"direct_url": resolved_offer_url})
@@ -94,8 +127,7 @@ class CitationVerifier:
             if job and job.original_url:
                 resolved_job_url = ledger.resolve_verified_url(job.original_url)
                 if resolved_job_url is None:
-                    if job.original_url not in rejected_urls:
-                        rejected_urls.append(job.original_url)
+                    _record_rejected(job.original_url)
                     job = job.model_copy(update={"original_url": resolved_primary})
                 else:
                     job = job.model_copy(update={"original_url": resolved_job_url})
@@ -136,6 +168,7 @@ class CitationVerifier:
                 item.model_copy(
                     update={
                         "url": resolved_primary,
+                        "summary": clean_summary,
                         "claims": sanitized_claims,
                         "offer": offer,
                         "job": job,
@@ -145,18 +178,35 @@ class CitationVerifier:
                 )
             )
 
-        # Para investigación, asegurar que fuentes primarias y oficiales aparezcan primero.
-        if report.intent == IntentType.RESEARCH:
-            research_order = {
+        # Priorizar fuentes primarias/directas frente a agregadores o blogs según intención.
+        tier_order_by_intent: dict[IntentType, dict[SourceTier, int]] = {
+            IntentType.RESEARCH: {
                 SourceTier.PRIMARY: 0,
                 SourceTier.OFFICIAL: 1,
                 SourceTier.UNKNOWN: 2,
                 SourceTier.SECONDARY: 3,
                 SourceTier.AGGREGATOR: 4,
-            }
+            },
+            IntentType.OFFERS: {
+                SourceTier.OFFICIAL: 0,
+                SourceTier.PRIMARY: 1,
+                SourceTier.UNKNOWN: 2,
+                SourceTier.SECONDARY: 3,
+                SourceTier.AGGREGATOR: 4,
+            },
+            IntentType.JOBS: {
+                SourceTier.OFFICIAL: 0,
+                SourceTier.PRIMARY: 1,
+                SourceTier.UNKNOWN: 2,
+                SourceTier.AGGREGATOR: 3,
+                SourceTier.SECONDARY: 4,
+            },
+        }
+        if report.intent in tier_order_by_intent:
+            order = tier_order_by_intent[report.intent]
             verified_results.sort(
                 key=lambda it: (
-                    research_order.get(it.source_tier, 99),
+                    order.get(it.source_tier, 99),
                     -(it.published_at.timestamp() if it.published_at else 0.0),
                 )
             )
@@ -166,7 +216,12 @@ class CitationVerifier:
             valid_sources = _filter_urls(claim.source_urls)
             if valid_sources:
                 sanitized_summary_claims.append(
-                    claim.model_copy(update={"source_urls": valid_sources})
+                    claim.model_copy(
+                        update={
+                            "statement": _sanitize_inline_text(claim.statement),
+                            "source_urls": valid_sources,
+                        }
+                    )
                 )
 
         if not sanitized_summary_claims and verified_results:
@@ -193,7 +248,7 @@ class CitationVerifier:
             if entry not in unverified_notes:
                 unverified_notes.append(entry)
 
-        brief_summary = report.brief_summary.strip()
+        brief_summary = _sanitize_inline_text(report.brief_summary.strip())
         if not verified_results:
             brief_summary = (
                 "No se pudieron verificar fuentes web legibles que respondan a la consulta. "
@@ -232,16 +287,26 @@ def validate_report_links(report: AgentReport, ledger: EvidenceLedger) -> list[s
     """Audita un AgentReport y devuelve una lista de infracciones (vacía si es válido)."""
     violations: list[str] = []
 
+    for inline_url in _extract_inline_urls(report.brief_summary):
+        if not is_valid_http_url(inline_url) or not ledger.is_verified_url(inline_url):
+            violations.append(f"URL inline no verificada en brief_summary: {inline_url!r}")
+
     for claim in report.summary_claims:
         if not claim.source_urls:
             violations.append(f"Afirmación en resumen sin enlaces: {claim.statement!r}")
         for url in claim.source_urls:
             if not is_valid_http_url(url) or not ledger.is_verified_url(url):
                 violations.append(f"URL no verificada en resumen: {url!r}")
+        for inline_url in _extract_inline_urls(claim.statement):
+            if not is_valid_http_url(inline_url) or not ledger.is_verified_url(inline_url):
+                violations.append(f"URL inline no verificada en summary_claim: {inline_url!r}")
 
     for item in report.results:
         if not is_valid_http_url(item.url) or not ledger.is_verified_url(item.url):
             violations.append(f"URL principal de resultado no verificada: {item.url!r}")
+        for inline_url in _extract_inline_urls(item.summary):
+            if not is_valid_http_url(inline_url) or not ledger.is_verified_url(inline_url):
+                violations.append(f"URL inline no verificada en resumen de ítem: {inline_url!r}")
         if not item.claims:
             violations.append(f"Resultado sin afirmaciones citadas: {item.url!r}")
         for claim in item.claims:
@@ -250,6 +315,9 @@ def validate_report_links(report: AgentReport, ledger: EvidenceLedger) -> list[s
             for url in claim.source_urls:
                 if not is_valid_http_url(url) or not ledger.is_verified_url(url):
                     violations.append(f"URL no verificada en afirmación: {url!r}")
+            for inline_url in _extract_inline_urls(claim.statement):
+                if not is_valid_http_url(inline_url) or not ledger.is_verified_url(inline_url):
+                    violations.append(f"URL inline no verificada en afirmación: {inline_url!r}")
 
         if (
             item.offer
