@@ -17,7 +17,12 @@ from agente_buscador.models import (
     StructuredOfferData,
 )
 from agente_buscador.search.base import parse_published_datetime
-from agente_buscador.utils.urls import canonicalize_url, is_valid_http_url
+from agente_buscador.utils.urls import (
+    canonicalize_url,
+    is_direct_product_url,
+    is_listing_or_search_url,
+    is_valid_http_url,
+)
 
 _CHALLENGE_TITLES = (
     "just a moment",
@@ -373,9 +378,93 @@ def extract_page_content(
                 published_at = job.published_at
                 published_raw = job.published_at_raw
 
-    links_found: list[str] = []
+    if not offers and not is_listing_or_search_url(base_url):
+        meta_price = _first_meta_content(
+            soup,
+            ("property", "product:price:amount"),
+            ("property", "og:price:amount"),
+            ("itemprop", "price"),
+            ("name", "twitter:data1"),
+        )
+        meta_curr = _first_meta_content(
+            soup,
+            ("property", "product:price:currency"),
+            ("property", "og:price:currency"),
+            ("itemprop", "priceCurrency"),
+        )
+        dom_price_text = meta_price
+        if not dom_price_text:
+            for selector in (
+                "#corePriceDisplay_desktop_feature_div .a-price .a-offscreen",
+                "#corePrice_feature_div .a-price .a-offscreen",
+                ".a-price .a-offscreen",
+                "[itemprop='price']",
+            ):
+                el = soup.select_one(selector)
+                if el is not None:
+                    candidate = str(el.get("content") or el.get_text() or "").strip()
+                    if candidate and any(ch.isdigit() for ch in candidate):
+                        dom_price_text = candidate
+                        break
+        if dom_price_text:
+            num_match = re.search(r"\d[\d.,]*", dom_price_text)
+            if num_match:
+                curr_guess = meta_curr
+                if not curr_guess:
+                    if "€" in dom_price_text or "EUR" in dom_price_text.upper():
+                        curr_guess = "EUR"
+                    elif "$" in dom_price_text or "USD" in dom_price_text.upper():
+                        curr_guess = "USD"
+                offers.append(
+                    StructuredOfferData(
+                        product_name=title or None,
+                        price=num_match.group(0),
+                        currency=curr_guess,
+                        store=site_name,
+                        direct_url=base_url if is_valid_http_url(base_url) else None,
+                    )
+                )
+
+    _ignored_link_parts = (
+        "/login",
+        "/signin",
+        "/register",
+        "/cart",
+        "/carrito",
+        "/checkout",
+        "/privacy",
+        "/privacidad",
+        "/cookies",
+        "/terms",
+        "/legal",
+        "/aviso-legal",
+        "/ayuda",
+        "/contacto",
+        "/wishlist",
+        "/account",
+        "/mi-cuenta",
+        "/sspa/",
+        "/gp/help",
+        "/customer-reviews",
+    )
+
+    main_container = (
+        soup.find("main")
+        or soup.find(id="search")
+        or soup.find("article")
+        or soup.find(attrs={"role": "main"})
+    )
+    anchor_pool = (
+        list(main_container.find_all("a", href=True)) if isinstance(main_container, Tag) else []
+    )
+    if len(anchor_pool) < 10:
+        anchor_pool.extend(soup.find_all("a", href=True))
+
+    base_canonical = canonicalize_url(base_url) if is_valid_http_url(base_url) else base_url
+    prioritized_links: list[str] = []
+    regular_links: list[str] = []
     seen_links: set[str] = set()
-    for anchor in soup.find_all("a", href=True):
+    for anchor in anchor_pool[:400]:
         href = anchor.get("href")
         if not isinstance(href, str) or not href.strip():
             continue
@@ -383,11 +472,22 @@ def extract_page_content(
         if not is_valid_http_url(joined):
             continue
         norm = canonicalize_url(joined)
-        if norm not in seen_links:
-            seen_links.add(norm)
-            links_found.append(norm)
-            if len(links_found) >= 50:
-                break
+        if "/dp/" in norm:
+            norm = norm.split("/ref=", 1)[0].split("?", 1)[0]
+        if norm in seen_links or norm == base_canonical:
+            continue
+        lowered_norm = norm.lower()
+        if any(part in lowered_norm for part in _ignored_link_parts):
+            continue
+        seen_links.add(norm)
+        if is_direct_product_url(norm) or "/jobs/" in lowered_norm or "/careers/" in lowered_norm:
+            prioritized_links.append(norm)
+        elif not is_listing_or_search_url(norm):
+            regular_links.append(norm)
+        if len(prioritized_links) >= 40:
+            break
+
+    links_found = (prioritized_links + regular_links)[:50]
 
     # Extracción principal de texto limpio
     trafilatura_text = (

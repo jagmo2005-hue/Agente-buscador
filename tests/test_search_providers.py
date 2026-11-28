@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
+from agente_buscador.browser.extractor import extract_page_content
 from agente_buscador.config import Settings
 from agente_buscador.models import (
     ConfigurationError,
@@ -21,12 +22,19 @@ from agente_buscador.search.base import parse_published_datetime
 from agente_buscador.search.brave import BraveSearchProvider
 from agente_buscador.search.factory import create_search_provider
 from agente_buscador.search.tavily import TavilySearchProvider
-from agente_buscador.search.variants import detect_intent, generate_query_variants
+from agente_buscador.search.variants import (
+    detect_intent,
+    extract_budget_constraint,
+    generate_query_variants,
+)
 from agente_buscador.utils.urls import (
     canonicalize_url,
     classify_source_tier,
     deduplicate_search_results,
     extract_domain,
+    is_listing_or_search_url,
+    is_retail_store,
+    is_social_or_editorial,
     is_valid_http_url,
 )
 
@@ -335,3 +343,41 @@ def test_intent_detection_and_query_variants() -> None:
     # Evitar falsos positivos por subcadenas ("ley" en "Valley", "vs" en "devs")
     assert detect_intent("Historia de Silicon Valley") == IntentType.GENERAL
     assert detect_intent("Eventos para devs en Madrid") == IntentType.GENERAL
+
+
+def test_budget_extraction_and_retail_offer_variants() -> None:
+    assert extract_budget_constraint("portátil SolidWorks por 700€ o menos") == (700.0, "EUR")
+    assert extract_budget_constraint("portátil ingeniería mecánica 700 euros") == (700.0, "EUR")
+    assert extract_budget_constraint("laptop under $850") == (850.0, "USD")
+    assert extract_budget_constraint("monitor OLED sin límite") == (None, None)
+
+    assert is_retail_store("https://www.pccomponentes.com/portatil-x")
+    assert is_social_or_editorial("https://www.instagram.com/p/abc")
+    assert is_social_or_editorial("https://www.mundodeportivo.com/algo")
+    assert is_listing_or_search_url(
+        "https://www.asus.com/es/laptops/for-gaming/all-series/filter?Spec=34"
+    )
+    assert not is_listing_or_search_url("https://www.amazon.es/dp/B0EXAMPLE1")
+    assert classify_source_tier("https://www.pccomponentes.com/x", IntentType.OFFERS) == (
+        SourceTier.OFFICIAL
+    )
+    assert classify_source_tier("https://www.instagram.com/p/x", IntentType.OFFERS) == (
+        SourceTier.SECONDARY
+    )
+
+    laptop_offers = generate_query_variants(
+        "Quiero buscar una buena oferta en este black friday de un ordenador portátil "
+        "para SolidWorks e IA por 700€ o menos",
+        country="es",
+    )
+    assert laptop_offers.intent == IntentType.OFFERS
+    assert any("amazon.es" in q.include_domains for q in laptop_offers.queries)
+    assert all("instagram.com" in q.exclude_domains for q in laptop_offers.queries)
+    assert any(q.days == 30 for q in laptop_offers.queries)
+
+    _, extracted_meta = extract_page_content(
+        '<html><body><a href="https://www.amazon.es/Lenovo-LOQ/dp/B0ABC12345/ref=sr_1_1?qid=123">'
+        "Ver oferta</a></body></html>",
+        base_url="https://www.amazon.es/s?k=portatil",
+    )
+    assert extracted_meta.links_found == ["https://www.amazon.es/Lenovo-LOQ/dp/B0ABC12345"]

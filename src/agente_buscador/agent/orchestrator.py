@@ -21,6 +21,11 @@ from agente_buscador.models import (
 )
 from agente_buscador.search.base import SearchProvider
 from agente_buscador.search.factory import create_search_provider
+from agente_buscador.utils.urls import (
+    classify_source_tier,
+    is_direct_product_url,
+    is_listing_or_search_url,
+)
 from agente_buscador.verification.checker import CitationVerifier
 from agente_buscador.verification.ledger import EvidenceLedger
 from agente_buscador.vision.base import VisionAnalyzer
@@ -52,8 +57,8 @@ _PRIORITY_BY_INTENT: dict[IntentType, dict[SourceTier, int]] = {
         SourceTier.OFFICIAL: 0,
         SourceTier.PRIMARY: 1,
         SourceTier.UNKNOWN: 2,
-        SourceTier.SECONDARY: 3,
-        SourceTier.AGGREGATOR: 4,
+        SourceTier.AGGREGATOR: 3,
+        SourceTier.SECONDARY: 4,
     },
 }
 
@@ -65,7 +70,7 @@ def select_candidate_urls(
     limit: int,
     extra_urls: Sequence[str] = (),
 ) -> list[str]:
-    """Prioriza URLs no visitadas por fiabilidad, frescura y diversidad de dominio."""
+    """Prioriza URLs no visitadas por fiabilidad, ficha directa, frescura y diversidad."""
     tier_ranks = _PRIORITY_BY_INTENT.get(
         intent,
         {
@@ -77,26 +82,36 @@ def select_candidate_urls(
         },
     )
 
+    def _offer_page_rank(url: str) -> int:
+        if intent != IntentType.OFFERS:
+            return 0
+        if is_direct_product_url(url):
+            return 0
+        if is_listing_or_search_url(url):
+            return 2
+        return 1
+
     ordered = sorted(
         candidates,
         key=lambda item: (
-            tier_ranks.get(item.source_tier, 99),
+            tier_ranks.get(classify_source_tier(item.canonical_url, intent), 99),
+            _offer_page_rank(item.url),
             -(item.published_at.timestamp() if item.published_at else 0.0),
             -(item.score if item.score is not None else 0.0),
         ),
     )
 
+    ordered_extra = sorted(extra_urls, key=_offer_page_rank)
+
     selected: list[str] = []
     seen_urls: set[str] = set()
     domain_counts: dict[str, int] = {}
 
-    # Primero URLs directas descubiertas (ej. tienda u oferta original enlazada desde un agregador)
-    for raw_url in extra_urls:
+    for raw_url in ordered_extra:
         if raw_url not in seen_urls and len(selected) < limit:
             seen_urls.add(raw_url)
             selected.append(raw_url)
 
-    # Primera pasada buscando diversidad de dominios (máximo 1 URL por dominio en esta pasada)
     for item in ordered:
         if len(selected) >= limit:
             break
@@ -106,7 +121,6 @@ def select_candidate_urls(
         domain_counts[item.domain] = 1
         selected.append(item.url)
 
-    # Segunda pasada si aún hay cupo
     for item in ordered:
         if len(selected) >= limit:
             break
@@ -209,6 +223,7 @@ class SearchAgent:
         pending_direct_urls: list[str] = []
         all_contradictions: list[ContradictionNote] = []
         last_gaps: list[str] = []
+        runtime_warnings: list[str] = []
 
         plan = await self._planner.plan_initial(question, intent=intent)
         resolved_intent = plan.intent
@@ -234,6 +249,7 @@ class SearchAgent:
             if target_urls:
                 opened_pages = await self._navigator.open_many(
                     target_urls,
+                    intent=resolved_intent,
                     max_concurrency=self._settings.browser_max_concurrency,
                 )
                 if use_vision and self._vision is not None:
@@ -252,8 +268,13 @@ class SearchAgent:
                                     intent=resolved_intent,
                                     force=force_visual,
                                 )
-                            except VisionAnalysisError:
-                                pass
+                            except VisionAnalysisError as exc:
+                                summary_err = " ".join(str(exc).split())[:160]
+                                warn = (
+                                    f"Análisis visual ({exc.provider}) no disponible: {summary_err}"
+                                )
+                                if warn not in runtime_warnings:
+                                    runtime_warnings.append(warn)
                         analyzed_pages.append(page)
                     opened_pages = analyzed_pages
 
@@ -281,6 +302,10 @@ class SearchAgent:
             if not current_queries and not pending_direct_urls and not remaining_unvisited:
                 break
 
+        for warn in self._planner.warnings:
+            if warn not in runtime_warnings:
+                runtime_warnings.append(warn)
+
         return await self._synthesizer.synthesize(
             question=question,
             intent=resolved_intent,
@@ -290,4 +315,5 @@ class SearchAgent:
             ledger=ledger,
             gaps=last_gaps,
             contradictions=all_contradictions,
+            runtime_warnings=runtime_warnings,
         )

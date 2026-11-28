@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import httpx
+
+from agente_buscador.agent.llm import GeminiLLMClient
+from agente_buscador.agent.synthesizer import ReportSynthesizer
 from agente_buscador.models import (
     AgentReport,
     ContradictionNote,
@@ -384,3 +388,86 @@ def test_inline_url_redaction_and_comparison_table() -> None:
         "| PostgreSQL | OLTP | PostgreSQL | [ver fuente](https://www.postgresql.org/about/) |"
         in markdown
     )
+
+
+async def test_offers_filtering_budget_sorting_and_llm_error_visibility() -> None:
+    ledger = EvidenceLedger()
+    insta_url = "https://www.instagram.com/p/Df1WWE-lRs9"
+    old_url = "https://computerhoy.20minutos.es/recomendados/oferta-2016"
+    expensive_url = "https://www.lenovo.com/es/es/p/workstation-1449"
+    cheap_url = "https://www.pccomponentes.com/lenovo-ideapad-649"
+
+    ledger.record_pages(
+        [
+            _make_readable_page(
+                insta_url,
+                title="Instagram",
+                tier=SourceTier.SECONDARY,
+                published_at=datetime(2026, 11, 20, tzinfo=UTC),
+            ),
+            _make_readable_page(
+                old_url,
+                title="Oferta vieja 2016",
+                tier=SourceTier.SECONDARY,
+                published_at=datetime(2016, 11, 25, tzinfo=UTC),
+            ),
+            _make_readable_page(
+                expensive_url,
+                title="Workstation Pro",
+                tier=SourceTier.OFFICIAL,
+                text="Intel Core Ultra 7 | 32GB RAM | 1TB SSD | 1449.00 EUR",
+                offers=[
+                    StructuredOfferData(
+                        product_name="Workstation Pro",
+                        price="1449.00",
+                        currency="EUR",
+                        store="Lenovo",
+                        direct_url=expensive_url,
+                    )
+                ],
+            ),
+            _make_readable_page(
+                cheap_url,
+                title="Lenovo IdeaPad Slim",
+                tier=SourceTier.OFFICIAL,
+                text="AMD Ryzen 7 7735HS | 16GB RAM | 512GB SSD | Batería 65Wh | 649.00 EUR",
+                offers=[
+                    StructuredOfferData(
+                        product_name="Lenovo IdeaPad Slim",
+                        price="649.00",
+                        currency="EUR",
+                        store="PcComponentes",
+                        direct_url=cheap_url,
+                    )
+                ],
+            ),
+        ]
+    )
+
+    def failing_gemini(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(402, json={"error": {"code": 402, "message": "credits depleted"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(failing_gemini)) as client:
+        llm = GeminiLLMClient("gem-key", client=client)
+        synth = ReportSynthesizer(llm_client=llm)
+        report = await synth.synthesize(
+            question="Oferta portátil SolidWorks por 700€ o menos",
+            intent=IntentType.OFFERS,
+            search_provider_name="tavily",
+            iterations_run=2,
+            executed_queries=["portátil 16GB SSD oferta 700 EUR"],
+            ledger=ledger,
+            gaps=[],
+            contradictions=[],
+        )
+
+    assert validate_report_links(report, ledger) == []
+    # Social y artículos de 2016 quedan descartados de results
+    result_urls = [item.url for item in report.results]
+    assert result_urls == [cheap_url, expensive_url]
+    assert report.results[0].offer is not None
+    assert report.results[0].offer.price == "649.00"
+    assert "supera el presupuesto" in " ".join(report.results[1].missing_fields)
+    assert any("HTTP 402" in note for note in report.verification.unverified_or_blocked)
+    assert any(insta_url in note for note in report.verification.unverified_or_blocked)
+    assert any(old_url in note for note in report.verification.unverified_or_blocked)
