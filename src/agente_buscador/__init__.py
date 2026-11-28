@@ -18,7 +18,11 @@ from agente_buscador.models import (
     SourceTier,
     StructuredJobData,
     StructuredOfferData,
+    VisionAnalysisError,
+    VisionAnalysisResult,
+    VisualFinding,
 )
+from agente_buscador.vision import VisionAnalyzer, create_vision_analyzer
 
 __all__ = [
     "AgenteBuscadorError",
@@ -37,6 +41,11 @@ __all__ = [
     "SourceTier",
     "StructuredJobData",
     "StructuredOfferData",
+    "VisionAnalysisError",
+    "VisionAnalysisResult",
+    "VisionAnalyzer",
+    "VisualFinding",
     "WebNavigator",
+    "create_vision_analyzer",
     "get_settings",
 ]

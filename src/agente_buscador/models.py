@@ -167,6 +167,46 @@ class ExtractedMetadata(BaseModel):
     links_found: list[str] = Field(default_factory=list)
 
 
+class VisionAnalysisError(AgenteBuscadorError):
+    """Error al analizar una imagen o captura con un modelo multimodal."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.status_code = status_code
+
+
+class VisualFinding(BaseModel):
+    """Hallazgos estructurados extraídos visualmente de una captura o imagen."""
+
+    summary: str = ""
+    extracted_facts: list[str] = Field(default_factory=list)
+    detected_offers: list[StructuredOfferData] = Field(default_factory=list)
+    detected_jobs: list[StructuredJobData] = Field(default_factory=list)
+    detected_dates: list[str] = Field(default_factory=list)
+    visible_text_snippets: list[str] = Field(default_factory=list)
+    confidence: Literal["high", "medium", "low"] = "medium"
+    limitations: list[str] = Field(default_factory=list)
+
+
+class VisionAnalysisResult(BaseModel):
+    """Resultado completo de analizar una captura vinculada a una URL leída."""
+
+    source_url: str
+    image_path: str
+    provider: str
+    model: str
+    analyzed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    finding: VisualFinding
+    raw_response: str = ""
+
+
 class FetchedPage(BaseModel):
     """Resultado completo de abrir y leer una URL real con Playwright."""
 
@@ -188,6 +228,7 @@ class FetchedPage(BaseModel):
     blocked_reason: str | None = None
     error: str | None = None
     needs_visual_analysis: bool = False
+    visual_analysis: VisionAnalysisResult | None = None
 
     @property
     def is_readable(self) -> bool:
