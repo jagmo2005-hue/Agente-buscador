@@ -108,3 +108,88 @@ class QueryBatch(BaseModel):
 
     intent: IntentType
     queries: list[SearchQuery] = Field(default_factory=list)
+
+
+class BrowserNavigationError(AgenteBuscadorError):
+    """Error crítico al inicializar o controlar el navegador Playwright."""
+
+
+class PageStatus(StrEnum):
+    """Estado de lectura real de una página web."""
+
+    OK = "ok"
+    BLOCKED = "blocked"
+    HTTP_ERROR = "http_error"
+    TIMEOUT = "timeout"
+    NAVIGATION_ERROR = "navigation_error"
+    EMPTY = "empty"
+
+
+class StructuredOfferData(BaseModel):
+    """Datos estructurados de oferta extraídos de la página (Schema.org / DOM)."""
+
+    product_name: str | None = None
+    price: str | None = None
+    currency: str | None = None
+    store: str | None = None
+    availability: str | None = None
+    direct_url: str | None = None
+
+
+class StructuredJobData(BaseModel):
+    """Datos estructurados de empleo extraídos de la página (Schema.org / DOM)."""
+
+    title: str | None = None
+    company: str | None = None
+    location: str | None = None
+    modality: str | None = None
+    published_at: datetime | None = None
+    published_at_raw: str | None = None
+    salary: str | None = None
+    original_url: str | None = None
+
+
+class ExtractedMetadata(BaseModel):
+    """Metadatos extraídos de HTML, cabeceras semánticas y JSON-LD."""
+
+    title: str = ""
+    canonical_url: str | None = None
+    description: str = ""
+    author: str | None = None
+    site_name: str | None = None
+    language: str | None = None
+    published_at: datetime | None = None
+    published_at_raw: str | None = None
+    modified_at: datetime | None = None
+    json_ld_types: list[str] = Field(default_factory=list)
+    offers: list[StructuredOfferData] = Field(default_factory=list)
+    jobs: list[StructuredJobData] = Field(default_factory=list)
+    links_found: list[str] = Field(default_factory=list)
+
+
+class FetchedPage(BaseModel):
+    """Resultado completo de abrir y leer una URL real con Playwright."""
+
+    requested_url: str
+    final_url: str
+    canonical_url: str
+    domain: str
+    status: PageStatus
+    http_status: int | None = None
+    title: str = ""
+    text: str = ""
+    text_length: int = 0
+    metadata: ExtractedMetadata = Field(default_factory=ExtractedMetadata)
+    source_tier: SourceTier = SourceTier.UNKNOWN
+    fetched_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    screenshot_path: str | None = None
+    cookies_accepted: bool = False
+    scroll_steps_performed: int = 0
+    blocked_reason: str | None = None
+    error: str | None = None
+    needs_visual_analysis: bool = False
+
+    @property
+    def is_readable(self) -> bool:
+        """Indica si la página se abrió correctamente y contiene texto útil."""
+        return self.status == PageStatus.OK and bool(self.text.strip())

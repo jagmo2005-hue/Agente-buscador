@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     max_pages_per_iteration: int = Field(default=5, ge=1, le=20)
     request_timeout_seconds: float = Field(default=20.0, gt=0.0)
 
+    browser_headless: bool = True
+    browser_timeout_ms: int = Field(default=20_000, ge=1_000)
+    browser_wait_after_load_ms: int = Field(default=800, ge=0)
+    browser_scroll_steps: int = Field(default=3, ge=0, le=20)
+    browser_scroll_delay_ms: int = Field(default=350, ge=0)
+    browser_max_concurrency: int = Field(default=3, ge=1, le=10)
+    browser_capture_screenshots: bool = True
+    screenshots_dir: str = ".agente_cache/screenshots"
+
     @field_validator(
         "tavily_api_key",
         "brave_search_api_key",
