@@ -30,6 +30,7 @@ from agente_buscador.config import Settings
 from agente_buscador.models import (
     BrowserNavigationError,
     FetchedPage,
+    IntentType,
     PageStatus,
 )
 from agente_buscador.utils.urls import (
@@ -231,6 +232,7 @@ class WebNavigator:
         self,
         url: str,
         *,
+        intent: IntentType = IntentType.GENERAL,
         capture_screenshot: bool | None = None,
         wait_for_selector: str | None = None,
         scroll_steps: int | None = None,
@@ -343,7 +345,7 @@ class WebNavigator:
                 text=extracted_text,
                 text_length=len(extracted_text),
                 metadata=metadata,
-                source_tier=classify_source_tier(canonical_final),
+                source_tier=classify_source_tier(canonical_final, intent),
                 screenshot_path=screenshot_path,
                 cookies_accepted=cookies_accepted,
                 scroll_steps_performed=scrolls_done,
@@ -364,7 +366,7 @@ class WebNavigator:
                 canonical_url=canonical_fallback,
                 domain=extract_domain(canonical_fallback),
                 status=PageStatus.TIMEOUT,
-                source_tier=classify_source_tier(canonical_fallback),
+                source_tier=classify_source_tier(canonical_fallback, intent),
                 error=f"Tiempo de espera agotado al abrir la página: {exc}",
             )
         except PlaywrightError as exc:
@@ -375,7 +377,7 @@ class WebNavigator:
                 canonical_url=canonical_fallback,
                 domain=extract_domain(canonical_fallback),
                 status=PageStatus.NAVIGATION_ERROR,
-                source_tier=classify_source_tier(canonical_fallback),
+                source_tier=classify_source_tier(canonical_fallback, intent),
                 error=f"Error al navegar hacia la página: {exc}",
             )
         finally:
@@ -394,6 +396,7 @@ class WebNavigator:
         self,
         urls: Sequence[str],
         *,
+        intent: IntentType = IntentType.GENERAL,
         max_concurrency: int = 3,
         capture_screenshot: bool | None = None,
         scroll_steps: int | None = None,
@@ -409,6 +412,7 @@ class WebNavigator:
             async with semaphore:
                 return await self.open_page(
                     target_url,
+                    intent=intent,
                     capture_screenshot=capture_screenshot,
                     scroll_steps=scroll_steps,
                 )

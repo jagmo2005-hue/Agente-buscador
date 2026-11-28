@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from agente_buscador.agent.llm import TextLLMClient
+from agente_buscador.agent.planner import is_stale_offer_page, parse_price_amount
 from agente_buscador.models import (
     AgentReport,
     ContradictionNote,
@@ -12,24 +13,65 @@ from agente_buscador.models import (
     IntentType,
     LLMProviderError,
     ResultItem,
+    SourceTier,
     StructuredJobData,
     StructuredOfferData,
     VerificationNote,
     VerifiedClaim,
 )
+from agente_buscador.search.variants import extract_budget_constraint
+from agente_buscador.utils.urls import is_listing_or_search_url, is_social_or_editorial
 from agente_buscador.verification.checker import CitationVerifier
 from agente_buscador.verification.ledger import EvidenceLedger
 
 _INLINE_PRICE_RE = re.compile(
-    r"(?P<num>\d{1,5}(?:[.,]\d{2})?)\s?(?P<curr>€|EUR|\$|USD|GBP)|"
-    r"(?P<curr2>€|\$|EUR|USD|GBP)\s?(?P<num2>\d{1,5}(?:[.,]\d{2})?)",
+    r"(?P<num>\d{1,5}(?:[.,]\d{3})*(?:[.,]\d{2})?)\s?(?P<curr>€|EUR|\$|USD|GBP)|"
+    r"(?P<curr2>€|\$|EUR|USD|GBP)\s?(?P<num2>\d{1,5}(?:[.,]\d{3})*(?:[.,]\d{2})?)",
     re.IGNORECASE,
+)
+
+_NON_PRODUCT_PRICE_CONTEXT = (
+    "envío",
+    "envio",
+    "gratis",
+    "/mes",
+    "al mes",
+    "cuota",
+    "ahorra",
+    "descuento",
+    "vale",
+    "desde ",
+)
+
+_SPEC_HINTS = (
+    "ryzen",
+    "intel",
+    "core ",
+    "ultra",
+    "rtx",
+    "gtx",
+    "radeon",
+    "ram",
+    "gb",
+    "ssd",
+    "tb",
+    "npu",
+    "batería",
+    "bateria",
+    "wh",
+    "pulgadas",
+    '"',
+    "hz",
+    "fhd",
+    "oled",
+    "ips",
 )
 
 
 def _extract_best_offer(page: FetchedPage) -> StructuredOfferData | None:
     if page.metadata.offers:
-        first = page.metadata.offers[0]
+        priced_offers = [o for o in page.metadata.offers if o.price]
+        first = priced_offers[0] if priced_offers else page.metadata.offers[0]
         return first.model_copy(
             update={
                 "store": first.store or page.metadata.site_name or page.domain,
@@ -45,21 +87,29 @@ def _extract_best_offer(page: FetchedPage) -> StructuredOfferData | None:
             }
         )
 
-    match = _INLINE_PRICE_RE.search(page.text)
-    if match:
-        price = match.group("num") or match.group("num2")
-        curr = match.group("curr") or match.group("curr2")
-        if curr == "€":
-            curr = "EUR"
-        elif curr == "$":
-            curr = "USD"
-        return StructuredOfferData(
-            product_name=page.title or None,
-            price=price,
-            currency=curr.upper() if curr else None,
-            store=page.metadata.site_name or page.domain,
-            direct_url=page.final_url,
-        )
+    if not is_listing_or_search_url(page.final_url):
+        for match in _INLINE_PRICE_RE.finditer(page.text):
+            start = max(0, match.start() - 35)
+            end = min(len(page.text), match.end() + 25)
+            context = page.text[start:end].lower()
+            if any(marker in context for marker in _NON_PRODUCT_PRICE_CONTEXT):
+                continue
+            price = match.group("num") or match.group("num2")
+            curr = match.group("curr") or match.group("curr2")
+            if curr == "€":
+                curr = "EUR"
+            elif curr == "$":
+                curr = "USD"
+            num_val = parse_price_amount(price)
+            if num_val is not None and num_val < 20.0:
+                continue
+            return StructuredOfferData(
+                product_name=page.title or None,
+                price=price,
+                currency=curr.upper() if curr else None,
+                store=page.metadata.site_name or page.domain,
+                direct_url=page.final_url,
+            )
 
     return StructuredOfferData(
         product_name=page.title or None,
@@ -107,9 +157,31 @@ def _extract_best_job(page: FetchedPage) -> StructuredJobData | None:
     )
 
 
-def _build_page_snippet(page: FetchedPage, max_len: int = 260) -> str:
+def _build_page_snippet(
+    page: FetchedPage,
+    *,
+    intent: IntentType = IntentType.GENERAL,
+    max_len: int = 300,
+) -> str:
     if page.visual_analysis and page.visual_analysis.finding.summary:
         return page.visual_analysis.finding.summary.strip()
+
+    if intent == IntentType.OFFERS:
+        spec_lines: list[str] = []
+        for raw_line in page.text.splitlines():
+            line = " ".join(raw_line.split())
+            if len(line) < 12 or len(line) > 180:
+                continue
+            lowered = line.lower()
+            if any(hint in lowered for hint in _SPEC_HINTS):
+                if line not in spec_lines:
+                    spec_lines.append(line)
+                if sum(len(s) for s in spec_lines) >= max_len:
+                    break
+        if spec_lines:
+            joined = " | ".join(spec_lines)
+            return joined[:max_len].rstrip() + ("..." if len(joined) > max_len else "")
+
     if page.metadata.description and len(page.metadata.description) >= 40:
         return page.metadata.description.strip()[:max_len]
     compact = " ".join(page.text.split())
@@ -136,6 +208,7 @@ class ReportSynthesizer:
     ) -> None:
         self._llm = llm_client
         self._verifier = verifier or CitationVerifier()
+        self.warnings: list[str] = []
 
     async def synthesize(
         self,
@@ -148,21 +221,53 @@ class ReportSynthesizer:
         ledger: EvidenceLedger,
         gaps: list[str],
         contradictions: list[ContradictionNote],
+        runtime_warnings: list[str] | None = None,
     ) -> AgentReport:
         """Genera un AgentReport verificado exclusivamente con páginas del EvidenceLedger."""
-        verified_pages = ledger.get_verified_pages(intent)
-        draft: AgentReport | None = None
+        all_verified = ledger.get_verified_pages(intent)
+        filtered_notes: list[str] = list(runtime_warnings or [])
 
-        if self._llm is not None and verified_pages:
+        candidate_pages = all_verified
+        if intent == IntentType.OFFERS:
+            usable_offers: list[FetchedPage] = []
+            for page in all_verified:
+                if (
+                    is_social_or_editorial(page.final_url)
+                    or page.source_tier == SourceTier.SECONDARY
+                ):
+                    filtered_notes.append(
+                        f"{page.final_url} (descartada: red social o medio editorial, "
+                        "no tienda directa)"
+                    )
+                    continue
+                if is_listing_or_search_url(page.final_url):
+                    filtered_notes.append(
+                        f"{page.final_url} (descartada: página de listado/búsqueda, "
+                        "no ficha directa de producto)"
+                    )
+                    continue
+                if is_stale_offer_page(page):
+                    pub_label = _source_date_label(page)
+                    filtered_notes.append(
+                        f"{page.final_url} (descartada: publicación antigua [{pub_label}], "
+                        "no vigente)"
+                    )
+                    continue
+                usable_offers.append(page)
+            candidate_pages = usable_offers
+
+        draft: AgentReport | None = None
+        if self._llm is not None and candidate_pages:
             draft = await self._synthesize_with_llm(
                 question=question,
                 intent=intent,
                 search_provider_name=search_provider_name,
                 iterations_run=iterations_run,
                 executed_queries=executed_queries,
-                verified_pages=verified_pages,
+                verified_pages=candidate_pages,
                 gaps=gaps,
                 contradictions=contradictions,
+                extra_unverified=filtered_notes,
             )
 
         if draft is None:
@@ -172,9 +277,10 @@ class ReportSynthesizer:
                 search_provider_name=search_provider_name,
                 iterations_run=iterations_run,
                 executed_queries=executed_queries,
-                verified_pages=verified_pages,
+                verified_pages=candidate_pages,
                 gaps=gaps,
                 contradictions=contradictions,
+                extra_unverified=filtered_notes,
             )
 
         return self._verifier.verify_and_sanitize(draft, ledger)
@@ -190,6 +296,7 @@ class ReportSynthesizer:
         verified_pages: list[FetchedPage],
         gaps: list[str],
         contradictions: list[ContradictionNote],
+        extra_unverified: list[str],
     ) -> AgentReport | None:
         id_to_page: dict[str, FetchedPage] = {}
         sources_text: list[str] = []
@@ -247,7 +354,14 @@ class ReportSynthesizer:
                     "reales abiertas."
                 ),
             )
-        except (LLMProviderError, ValueError):
+        except (LLMProviderError, ValueError) as exc:
+            summary_err = " ".join(str(exc).split())[:160]
+            msg = (
+                f"Síntesis LLM ({self._llm.provider_name}/{self._llm.model_name}) "
+                f"no disponible ({summary_err}); se aplicó síntesis extractiva."
+            )
+            if msg not in self.warnings:
+                self.warnings.append(msg)
             return None
 
         def _resolve_ids(raw_ids: object) -> list[str]:
@@ -259,9 +373,12 @@ class ReportSynthesizer:
                 if sid in id_to_page:
                     resolved.append(id_to_page[sid].final_url)
                 elif sid.startswith(("http://", "https://")):
-                    # Permitimos pasar URLs para que CitationVerifier las audite explícitamente
                     resolved.append(sid)
             return resolved
+
+        max_budget, budget_curr = (
+            extract_budget_constraint(question) if intent == IntentType.OFFERS else (None, None)
+        )
 
         summary_claims: list[VerifiedClaim] = []
         for raw_claim in data.get("summary_claims", []):
@@ -307,6 +424,9 @@ class ReportSynthesizer:
                 else {}
             )
 
+            offer = _extract_best_offer(page) if intent == IntentType.OFFERS else None
+            missing_fields = self._check_budget_missing(offer, max_budget, budget_curr)
+
             results.append(
                 ResultItem(
                     title=page.title or page.domain,
@@ -316,20 +436,32 @@ class ReportSynthesizer:
                     published_at=page.metadata.published_at,
                     published_at_raw=page.metadata.published_at_raw,
                     fetched_at=page.fetched_at,
-                    summary=str(raw_item.get("summary") or _build_page_snippet(page)).strip(),
+                    summary=str(
+                        raw_item.get("summary") or _build_page_snippet(page, intent=intent)
+                    ).strip(),
                     claims=claims,
-                    offer=_extract_best_offer(page) if intent == IntentType.OFFERS else None,
+                    offer=offer,
                     job=_extract_best_job(page) if intent == IntentType.JOBS else None,
                     comparison_attributes=attrs,
                     used_vision=page.visual_analysis is not None,
+                    missing_fields=missing_fields,
                 )
             )
 
-        # Asegura que páginas verificadas relevantes no se pierdan si el LLM omitió alguna
         for page in verified_pages:
             if page.final_url in used_pages:
                 continue
-            results.append(self._page_to_result_item(page, intent=intent))
+            results.append(
+                self._page_to_result_item(
+                    page,
+                    intent=intent,
+                    max_budget=max_budget,
+                    budget_curr=budget_curr,
+                )
+            )
+
+        if intent == IntentType.OFFERS and max_budget is not None:
+            results = self._sort_offers_by_budget(results, max_budget=max_budget)
 
         merged_contradictions = list(contradictions)
         for raw_con in data.get("contradictions", []):
@@ -363,13 +495,53 @@ class ReportSynthesizer:
             summary_claims=summary_claims,
             results=results,
             verification=VerificationNote(
+                unverified_or_blocked=list(dict.fromkeys([*extra_unverified, *self.warnings])),
                 gaps_remaining=gaps,
                 contradictions=merged_contradictions,
             ),
         )
 
-    def _page_to_result_item(self, page: FetchedPage, *, intent: IntentType) -> ResultItem:
-        snippet = _build_page_snippet(page)
+    def _check_budget_missing(
+        self,
+        offer: StructuredOfferData | None,
+        max_budget: float | None,
+        budget_curr: str | None,
+    ) -> list[str]:
+        if offer is None or max_budget is None or not offer.price:
+            return []
+        expected_curr = (budget_curr or "EUR").upper()
+        if offer.currency and offer.currency.upper() != expected_curr:
+            return [f"moneda distinta al presupuesto ({offer.currency} frente a {expected_curr})"]
+        amount = parse_price_amount(offer.price)
+        if amount is not None and amount > max_budget:
+            return [f"supera el presupuesto indicado de {int(max_budget)} {expected_curr}"]
+        return []
+
+    def _sort_offers_by_budget(
+        self,
+        results: list[ResultItem],
+        *,
+        max_budget: float,
+    ) -> list[ResultItem]:
+        def _rank(item: ResultItem) -> tuple[int, float]:
+            price_val = parse_price_amount(item.offer.price) if item.offer else None
+            if price_val is None:
+                return (2, 0.0)
+            if price_val <= max_budget:
+                return (0, price_val)
+            return (1, price_val)
+
+        return sorted(results, key=_rank)
+
+    def _page_to_result_item(
+        self,
+        page: FetchedPage,
+        *,
+        intent: IntentType,
+        max_budget: float | None = None,
+        budget_curr: str | None = None,
+    ) -> ResultItem:
+        snippet = _build_page_snippet(page, intent=intent)
         date_label = _source_date_label(page)
         claims: list[VerifiedClaim] = []
         if snippet:
@@ -391,6 +563,9 @@ class ReportSynthesizer:
                         )
                     )
 
+        offer = _extract_best_offer(page) if intent == IntentType.OFFERS else None
+        missing_fields = self._check_budget_missing(offer, max_budget, budget_curr)
+
         return ResultItem(
             title=page.title or page.domain,
             url=page.final_url,
@@ -401,9 +576,10 @@ class ReportSynthesizer:
             fetched_at=page.fetched_at,
             summary=snippet or f"Página leída en {page.domain}.",
             claims=claims,
-            offer=_extract_best_offer(page) if intent == IntentType.OFFERS else None,
+            offer=offer,
             job=_extract_best_job(page) if intent == IntentType.JOBS else None,
             used_vision=page.visual_analysis is not None,
+            missing_fields=missing_fields,
         )
 
     def _synthesize_extractive(
@@ -417,22 +593,64 @@ class ReportSynthesizer:
         verified_pages: list[FetchedPage],
         gaps: list[str],
         contradictions: list[ContradictionNote],
+        extra_unverified: list[str],
     ) -> AgentReport:
-        results = [self._page_to_result_item(page, intent=intent) for page in verified_pages]
+        max_budget, budget_curr = (
+            extract_budget_constraint(question) if intent == IntentType.OFFERS else (None, None)
+        )
+        results = [
+            self._page_to_result_item(
+                page,
+                intent=intent,
+                max_budget=max_budget,
+                budget_curr=budget_curr,
+            )
+            for page in verified_pages
+        ]
+        if intent == IntentType.OFFERS and max_budget is not None:
+            results = self._sort_offers_by_budget(results, max_budget=max_budget)
+
         summary_claims = [
             VerifiedClaim(
                 statement=item.summary,
                 source_urls=[item.url],
-                source_dates=[_source_date_label(verified_pages[idx])],
+                source_dates=[
+                    item.published_at_raw or f"consultada {item.fetched_at.strftime('%Y-%m-%d')}"
+                ],
             )
-            for idx, item in enumerate(results[:3])
+            for item in results[:3]
             if item.summary.strip()
         ]
-        brief = (
-            f"Se consultaron y verificaron {len(results)} fuente(s) web reales para '{question}'."
-            if results
-            else "No se encontraron fuentes legibles verificadas."
-        )
+        if not results:
+            brief = (
+                "No se encontraron ofertas o fuentes válidas vigentes que cumplan los requisitos "
+                "en las páginas abiertas."
+            )
+        elif intent == IntentType.OFFERS and max_budget is not None:
+            within = [
+                r
+                for r in results
+                if r.offer
+                and r.offer.price
+                and (parse_price_amount(r.offer.price) or float("inf")) <= max_budget
+            ]
+            if within:
+                brief = (
+                    f"Se verificaron {len(within)} oferta(s) dentro del presupuesto de "
+                    f"{int(max_budget)} {budget_curr or 'EUR'} "
+                    f"(de {len(results)} tienda(s) leída(s))."
+                )
+            else:
+                brief = (
+                    f"Se leyeron {len(results)} página(s) de tienda, pero ninguna mostró un precio "
+                    f"verificado dentro de {int(max_budget)} {budget_curr or 'EUR'}."
+                )
+        else:
+            brief = (
+                f"Se consultaron y verificaron {len(results)} fuente(s) web reales para "
+                f"'{question}'."
+            )
+
         return AgentReport(
             question=question,
             intent=intent,
@@ -443,6 +661,7 @@ class ReportSynthesizer:
             summary_claims=summary_claims,
             results=results,
             verification=VerificationNote(
+                unverified_or_blocked=list(dict.fromkeys([*extra_unverified, *self.warnings])),
                 gaps_remaining=gaps,
                 contradictions=contradictions,
             ),

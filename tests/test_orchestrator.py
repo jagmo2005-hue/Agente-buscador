@@ -328,7 +328,11 @@ async def test_iterative_search_agent_fallback_without_llm_keys(
     assert "1.2 TB/s" in report.results[0].summary
 
 
-def test_cli_config_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_config_and_missing_key_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)

@@ -94,20 +94,105 @@ AGGREGATOR_DOMAINS_OR_PREFIXES = (
     "hotukdeals.com",
 )
 
-SECONDARY_DOMAINS = frozenset(
+SOCIAL_AND_NOISE_DOMAINS = frozenset(
     {
-        "medium.com",
-        "substack.com",
-        "dev.to",
-        "hashnode.dev",
-        "reddit.com",
-        "quora.com",
-        "stackoverflow.com",
-        "wikipedia.org",
-        "es.wikipedia.org",
-        "en.wikipedia.org",
+        "instagram.com",
+        "facebook.com",
+        "fb.com",
+        "tiktok.com",
+        "youtube.com",
+        "youtu.be",
+        "x.com",
+        "twitter.com",
+        "pinterest.com",
+        "pinterest.es",
+        "threads.net",
     }
 )
+
+EDITORIAL_MEDIA_DOMAINS = frozenset(
+    {
+        "mundodeportivo.com",
+        "computerhoy.20minutos.es",
+        "20minutos.es",
+        "xataka.com",
+        "applesfera.com",
+        "genbeta.com",
+        "elchapuzasinformatico.com",
+        "profesionalreview.com",
+        "hardzone.es",
+        "elespanol.com",
+        "elconfidencial.com",
+        "elpais.com",
+        "elmundo.es",
+        "abc.es",
+        "lavanguardia.com",
+        "as.com",
+        "marca.com",
+        "techradar.com",
+        "tomsguide.com",
+        "tomshardware.com",
+        "theverge.com",
+        "wired.com",
+        "forbes.com",
+        "businessinsider.com",
+        "businessinsider.es",
+    }
+)
+
+RETAIL_STORE_DOMAINS = frozenset(
+    {
+        "pccomponentes.com",
+        "amazon.es",
+        "amazon.com",
+        "amazon.de",
+        "amazon.fr",
+        "amazon.co.uk",
+        "mediamarkt.es",
+        "mediamarkt.de",
+        "elcorteingles.es",
+        "coolmod.com",
+        "ldlc.com",
+        "fnac.es",
+        "carrefour.es",
+        "neobyte.com",
+        "aussar.es",
+        "lifeinformatica.com",
+        "pcbox.com",
+        "appinformatica.com",
+        "lenovo.com",
+        "hp.com",
+        "dell.com",
+        "asus.com",
+        "acer.com",
+        "msi.com",
+        "apple.com",
+        "samsung.com",
+    }
+)
+
+SECONDARY_DOMAINS = (
+    frozenset(
+        {
+            "medium.com",
+            "substack.com",
+            "dev.to",
+            "hashnode.dev",
+            "reddit.com",
+            "quora.com",
+            "stackoverflow.com",
+            "wikipedia.org",
+            "es.wikipedia.org",
+            "en.wikipedia.org",
+        }
+    )
+    | SOCIAL_AND_NOISE_DOMAINS
+    | EDITORIAL_MEDIA_DOMAINS
+)
+
+
+def _domain_matches(domain: str, candidates: frozenset[str]) -> bool:
+    return domain in candidates or any(domain.endswith(f".{item}") for item in candidates)
 
 
 def is_valid_http_url(url: str) -> bool:
@@ -131,6 +216,88 @@ def extract_domain(url: str) -> str:
     if host.startswith("www."):
         host = host[4:]
     return host
+
+
+def is_social_or_editorial(url: str) -> bool:
+    """Indica si una URL pertenece a redes sociales o medios/blogs editoriales."""
+    domain = extract_domain(url)
+    return bool(domain) and (
+        _domain_matches(domain, SOCIAL_AND_NOISE_DOMAINS)
+        or _domain_matches(domain, EDITORIAL_MEDIA_DOMAINS)
+    )
+
+
+def is_retail_store(url: str) -> bool:
+    """Indica si una URL pertenece a una tienda de comercio electrónico o fabricante."""
+    domain = extract_domain(url)
+    return bool(domain) and _domain_matches(domain, RETAIL_STORE_DOMAINS)
+
+
+_LISTING_PATH_MARKERS = (
+    "/search",
+    "/buscar",
+    "/busqueda",
+    "/resultados",
+    "/categorias/",
+    "/categoria/",
+    "/category/",
+    "/allmodels",
+    "/all-series",
+    "/filter",
+    "/vwa/",
+    "/our-best-",
+    "/nuestras-mejores-ofertas",
+)
+
+_LISTING_ENDINGS = (
+    "/portatiles",
+    "/portátiles",
+    "/ordenadores",
+    "/laptops",
+    "/electronica",
+)
+
+_PRODUCT_PATH_MARKERS = (
+    "/dp/",
+    "/gp/product",
+    "/ficha/",
+    "/p/",
+    "/pd/",
+    "/producto/",
+    "/product/",
+)
+
+
+def is_listing_or_search_url(url: str) -> bool:
+    """Detecta páginas de resultados de búsqueda o listados de categoría, no fichas directas."""
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
+    path = parsed.path.lower().rstrip("/")
+    query = parsed.query.lower()
+    if path == "/s" or path.endswith("/s") or "/s/" in path:
+        return True
+    if "/buy/" in path and not any(marker in path for marker in _PRODUCT_PATH_MARKERS):
+        return True
+    if "k=" in query and ("/s" in path or "search" in path):
+        return True
+    if "spec=" in query or "items=" in query:
+        return True
+    if path.endswith(_LISTING_ENDINGS):
+        return True
+    return any(marker in path for marker in _LISTING_PATH_MARKERS)
+
+
+def is_direct_product_url(url: str) -> bool:
+    """Detecta URLs que probablemente corresponden a una ficha individual de producto."""
+    if is_listing_or_search_url(url):
+        return False
+    lowered = url.lower()
+    if any(marker in lowered for marker in _PRODUCT_PATH_MARKERS):
+        return True
+    parsed_path = urlsplit(lowered).path
+    return parsed_path.endswith(".html") and len(parsed_path.rsplit("/", 1)[-1]) > 12
 
 
 def canonicalize_url(url: str) -> str:
@@ -165,14 +332,12 @@ def canonicalize_url(url: str) -> str:
 
 
 def classify_source_tier(url: str, intent: IntentType = IntentType.GENERAL) -> SourceTier:
-    """Clasifica de forma conservadora el tipo de fuente a partir de su dominio."""
+    """Clasifica el tipo de fuente a partir de su dominio y la intención."""
     domain = extract_domain(url)
     if not domain:
         return SourceTier.UNKNOWN
 
-    if domain in PRIMARY_EXACT_DOMAINS or any(
-        domain.endswith(f".{d}") for d in PRIMARY_EXACT_DOMAINS
-    ):
+    if _domain_matches(domain, PRIMARY_EXACT_DOMAINS):
         return SourceTier.PRIMARY
 
     if domain.endswith(PRIMARY_TLDS) or any(
@@ -183,18 +348,18 @@ def classify_source_tier(url: str, intent: IntentType = IntentType.GENERAL) -> S
     if domain in OFFICIAL_ATS_DOMAINS or domain.startswith(OFFICIAL_SUBDOMAIN_PREFIXES):
         return SourceTier.OFFICIAL
 
+    if intent == IntentType.OFFERS and _domain_matches(domain, RETAIL_STORE_DOMAINS):
+        return SourceTier.OFFICIAL
+
     if any(
         domain == pattern.rstrip(".") or domain.startswith(pattern) or f".{pattern}" in domain
         for pattern in AGGREGATOR_DOMAINS_OR_PREFIXES
     ):
         return SourceTier.AGGREGATOR
 
-    if domain in SECONDARY_DOMAINS or any(domain.endswith(f".{d}") for d in SECONDARY_DOMAINS):
+    if _domain_matches(domain, SECONDARY_DOMAINS):
         return SourceTier.SECONDARY
 
-    # En ofertas o empleo, cuando un dominio no es un agregador conocido ni blog comunitario,
-    # se mantiene UNKNOWN hasta inspeccionar la página real en fases posteriores.
-    _ = intent
     return SourceTier.UNKNOWN
 
 

@@ -1,4 +1,4 @@
-"""Detección heurística de intención y generación de variantes de búsqueda."""
+"""Detección heurística de intención, extracción de presupuesto y variantes de búsqueda."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ _OFFER_KEYWORDS = (
     "barato",
     "barata",
     "comprar",
+    "black friday",
+    "cyber monday",
     "deal",
     "deals",
     "discount",
@@ -147,6 +149,125 @@ _PRIMARY_RESEARCH_DOMAINS = [
     "github.com",
 ]
 
+_NON_SHOP_EXCLUDE_DOMAINS = [
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+    "youtube.com",
+    "pinterest.com",
+    "pinterest.es",
+    "x.com",
+    "twitter.com",
+    "reddit.com",
+    "mundodeportivo.com",
+    "computerhoy.20minutos.es",
+    "20minutos.es",
+]
+
+_ES_TECH_RETAIL_DOMAINS = [
+    "amazon.es",
+    "coolmod.com",
+    "ldlc.com",
+    "neobyte.com",
+    "aussar.es",
+    "lifeinformatica.com",
+    "lenovo.com",
+    "asus.com",
+]
+
+_TECH_HARDWARE_HINTS = (
+    "portátil",
+    "portatil",
+    "ordenador",
+    "laptop",
+    "pc",
+    "monitor",
+    "gráfica",
+    "grafica",
+    "gpu",
+    "rtx",
+    "ssd",
+    "ram",
+    "solidworks",
+    "cad",
+    "thinkpad",
+    "ideapad",
+    "macbook",
+    "ryzen",
+    "intel",
+)
+
+_BUDGET_RE = re.compile(
+    r"(?:por|hasta|menos\s+de|máximo|maximo|bajo|under|below|max|<=?)\s*"
+    r"(?P<curr_pre>€|\$|EUR|USD)?\s*(?P<amount>\d{2,5}(?:[.,]\d{1,2})?)\s*"
+    r"(?P<curr_post>€|euros?|eur|\$|usd|dolares|dólares)?|"
+    r"(?P<amount2>\d{2,5}(?:[.,]\d{1,2})?)\s*(?P<curr2>€|euros?|eur|\$|usd)\s*"
+    r"(?:o\s+menos|como\s+máximo|max|or\s+less)|"
+    r"\b(?P<amount3>\d{2,5}(?:[.,]\d{1,2})?)\s*(?P<curr3>€|euros?|eur|\$|usd)\b|"
+    r"(?P<curr4>€|\$)\s*(?P<amount4>\d{2,5}(?:[.,]\d{1,2})?)\b",
+    re.IGNORECASE,
+)
+
+_SPANISH_STOP_PHRASES = (
+    "quiero buscar",
+    "busco",
+    "una buena oferta",
+    "en este",
+    "que me sirva para",
+    "que tenga",
+    "que pueda",
+    "funcionar sin necesidad de",
+    "estar conectado siempre",
+    "buen almacenamiento",
+    "buenas prestaciones",
+    "para la",
+    "o menos",
+    "programas pesados",
+    "etc",
+)
+
+
+def extract_budget_constraint(user_query: str) -> tuple[float | None, str | None]:
+    """Extrae el presupuesto máximo indicado en la consulta (ej. 700.0, 'EUR')."""
+    match = _BUDGET_RE.search(user_query)
+    if not match:
+        return None, None
+    raw_num = (
+        match.group("amount")
+        or match.group("amount2")
+        or match.group("amount3")
+        or match.group("amount4")
+    )
+    raw_curr = (
+        match.group("curr_pre")
+        or match.group("curr_post")
+        or match.group("curr2")
+        or match.group("curr3")
+        or match.group("curr4")
+        or "EUR"
+    )
+    if not raw_num:
+        return None, None
+    try:
+        amount = float(raw_num.replace(",", "."))
+    except ValueError:
+        return None, None
+    norm_curr = "USD" if raw_curr.lower().startswith(("$", "usd", "dol", "dól")) else "EUR"
+    return amount, norm_curr
+
+
+def _is_tech_hardware_query(user_query: str) -> bool:
+    lowered = user_query.lower()
+    return any(hint in lowered for hint in _TECH_HARDWARE_HINTS)
+
+
+def _compact_offer_query(user_query: str) -> str:
+    cleaned = re.sub(r"[(),.;:!?]", " ", user_query.lower())
+    for phrase in _SPANISH_STOP_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+    tokens = [tok for tok in cleaned.split() if len(tok) > 1 or tok.isdigit()]
+    return " ".join(tokens[:10]) or user_query.strip()
+
 
 def detect_intent(user_query: str) -> IntentType:
     """Clasifica la intención principal de una consulta en español o inglés."""
@@ -190,38 +311,111 @@ def generate_query_variants(
         raise ValueError("La consulta del usuario no puede estar vacía.")
 
     resolved_intent = detect_intent(cleaned) if intent == IntentType.AUTO else intent
-    candidates: list[SearchQuery] = [
-        SearchQuery(
-            query=cleaned,
-            language=language,
-            country=country,
-            max_results=max_results,
-            rationale="Consulta principal literal",
-        )
-    ]
+    candidates: list[SearchQuery] = []
 
     if resolved_intent == IntentType.OFFERS:
-        candidates.extend(
-            [
-                SearchQuery(
-                    query=f"{cleaned} precio tienda oficial comprar",
-                    language=language,
-                    country=country,
-                    days=14,
-                    max_results=max_results,
-                    rationale="Búsqueda orientada a tiendas directas y precio actualizado",
-                ),
-                SearchQuery(
-                    query=f"{cleaned} price official store deal",
-                    language="en",
-                    country=country,
-                    days=14,
-                    max_results=max_results,
-                    rationale="Variante en inglés para ampliar cobertura de ofertas",
-                ),
-            ]
+        compact = _compact_offer_query(cleaned)
+        max_budget, curr = extract_budget_constraint(cleaned)
+        budget_tag = f"{int(max_budget)} {curr}" if max_budget else ""
+        is_tech = _is_tech_hardware_query(cleaned)
+
+        if is_tech and (
+            "portatil" in compact
+            or "portátil" in compact
+            or "ordenador" in compact
+            or "laptop" in compact
+        ):
+            candidates.extend(
+                [
+                    SearchQuery(
+                        query=(f"portátil 16GB 512GB SSD RTX 3050 OR Ryzen 7 {budget_tag}").strip(),
+                        language=language,
+                        country=country,
+                        include_domains=["amazon.es", "coolmod.com", "ldlc.com"]
+                        if country == "es"
+                        else [],
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Fichas directas de portátiles con GPU dedicada o Ryzen 7",
+                    ),
+                    SearchQuery(
+                        query=(
+                            f"portátil Lenovo IdeaPad OR HP Victus OR Acer Aspire 16GB SSD "
+                            f"{budget_tag}"
+                        ).strip(),
+                        language=language,
+                        country=country,
+                        include_domains=["mediamarkt.es", "elcorteingles.es", "neobyte.com"]
+                        if country == "es"
+                        else [],
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Modelos concretos en tiendas españolas dentro de presupuesto",
+                    ),
+                    SearchQuery(
+                        query=(
+                            f"portátil Ryzen 7 OR Core Ultra 5 16GB 1TB SSD oferta {budget_tag}"
+                        ).strip(),
+                        language=language,
+                        country=country,
+                        days=30,
+                        include_domains=_ES_TECH_RETAIL_DOMAINS if country == "es" else [],
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Ofertas recientes con buena batería y capacidades IA",
+                    ),
+                ]
+            )
+        else:
+            candidates.extend(
+                [
+                    SearchQuery(
+                        query=compact,
+                        language=language,
+                        country=country,
+                        days=30,
+                        include_domains=_ES_TECH_RETAIL_DOMAINS
+                        if (is_tech and country == "es")
+                        else [],
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Consulta principal limpia enfocada a producto y oferta vigente",
+                    ),
+                    SearchQuery(
+                        query=f"{compact} comprar precio stock",
+                        language=language,
+                        country=country,
+                        days=30,
+                        include_domains=_ES_TECH_RETAIL_DOMAINS
+                        if (is_tech and country == "es")
+                        else [],
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Búsqueda orientada a tiendas directas y precio actualizado",
+                    ),
+                    SearchQuery(
+                        query=f"{compact} deal price buy",
+                        language="en",
+                        country=country,
+                        days=30,
+                        exclude_domains=_NON_SHOP_EXCLUDE_DOMAINS,
+                        max_results=max_results,
+                        rationale="Variante en inglés para ampliar cobertura de ofertas",
+                    ),
+                ]
+            )
+    else:
+        candidates.append(
+            SearchQuery(
+                query=cleaned,
+                language=language,
+                country=country,
+                max_results=max_results,
+                rationale="Consulta principal literal",
+            )
         )
-    elif resolved_intent == IntentType.JOBS:
+
+    if resolved_intent == IntentType.JOBS:
         candidates.extend(
             [
                 SearchQuery(
@@ -305,7 +499,7 @@ def generate_query_variants(
                 ),
             ]
         )
-    else:
+    elif resolved_intent == IntentType.GENERAL:
         candidates.extend(
             [
                 SearchQuery(
